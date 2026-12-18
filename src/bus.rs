@@ -1,16 +1,17 @@
-//! Port of Chatry's EventEmitter bus (`message.ingress` / `egress.<platform>`).
+//! Port of Chatry's EventEmitter bus (`egress.<platform>`).
 
 use crate::umf::Envelope;
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone)]
 pub enum BusMsg {
-    Ingress(Envelope),
     Egress { target: String, envelope: Envelope },
 }
 
 pub type Bus = broadcast::Sender<BusMsg>;
 
-pub fn new_bus() -> (Bus, broadcast::Receiver<BusMsg>) {
-    broadcast::channel(1024)
+/// Create a broadcast bus with capacity 1024.
+#[must_use]
+pub fn new_bus() -> Bus {
+    broadcast::channel(1024).0
 }

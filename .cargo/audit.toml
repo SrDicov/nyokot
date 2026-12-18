@@ -1,20 +1,22 @@
 # cargo-audit configuration (must live at .cargo/audit.toml; root audit.toml is NOT read). CI runs plain `cargo audit`, which fails on any
-# matching advisory. Entries below are ONLY for advisories with no fixed
-# version available (verified 2026-09-19); anything fixable must be fixed by
-# bumping, not by ignoring (see rustls 0.23.43 -> 0.23.45 in Cargo.lock).
+# matching advisory. Entries below are ONLY for advisories with no compatible
+# fix on the shipped dependency line (verified 2026-12-18); anything fixable
+# must be fixed by bumping, not by ignoring (e.g. libsqlite3-sys -> 0.40.0,
+# rustls 0.23 -> 0.23.49, serde_json -> 1.0.157).
 [advisories]
 ignore = [
-    # RUSTSEC-2023-0071 (rsa, Marvin timing side-channel): advisory states
-    # `patched = []` - latest rsa 0.9.10 still affected. rsa is only pulled
-    # in via sqlx-mysql; this bot uses SQLite. Revisit if rsa ships a fix.
-    "RUSTSEC-2023-0071",
-    # rustls-webpki 0.102.8 (via rustls 0.22 <- tokio-rustls 0.25 /
-    # tungstenite 0.21, pinned by serenity 0.12): fixes exist only on the
-    # 0.103 line, which rustls 0.22 (req ^0.102.1) cannot use. All four need a
-    # malicious CA / misissuance or CRL use; the bot is a TLS client that does
-    # not use CRLs. Revisit with the serenity upgrade.
+    # rustls 0.22.4 and rustls-webpki 0.102.8 are pinned by
+    # serenity 0.12.5 -> tokio-tungstenite 0.21 -> rustls 0.22; the 0.22 line
+    # has no patched release (fixes exist only on 0.23.46+/0.103.16+).
+    # Mitigations: the bot is a TLS client to Discord/Stoat/GitHub, never logs
+    # TLS session Debug, does not use early data/ECH or CRLs.
+    # Upgrade path: serenity release with a rustls 0.23 tungstenite backend
+    # (or a switch to native-tls with static-openssl in Docker).
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
     "RUSTSEC-2026-0049",
     "RUSTSEC-2026-0098",
     "RUSTSEC-2026-0099",
     "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0382",
 ]

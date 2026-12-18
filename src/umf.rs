@@ -6,10 +6,6 @@
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-pub const PLATFORM_DISCORD: &str = "discord";
-pub const PLATFORM_STOAT: &str = "stoat";
-pub const PLATFORM_FLUXER: &str = "fluxer";
-
 pub const EVENT_PR: &str = "pr";
 pub const EVENT_ISSUE: &str = "is";
 pub const EVENT_COMMIT: &str = "co";
@@ -80,6 +76,9 @@ pub struct EnvelopeParams {
 
 /// Port of `createEnvelope()`: `platform` is lowercased and
 /// `trace_path` starts with the origin platform.
+///
+/// # Errors
+/// Returns [`Error::Umf`] when `platform` or `channel_id` is blank.
 pub fn create_envelope(p: EnvelopeParams) -> Result<Envelope> {
     if p.platform.trim().is_empty() || p.channel_id.trim().is_empty() {
         return Err(Error::Umf(
@@ -117,7 +116,7 @@ pub fn create_envelope(p: EnvelopeParams) -> Result<Envelope> {
 }
 
 fn uuid() -> String {
-    // ponytail: no uuid crate for one id — 128 bits from nanos + pid + counter.
+    // ponytail: short local id from time_ms + pid + counter, unique per process run, not a UUID; add uuid crate if global uniqueness is ever required.
     use std::sync::atomic::{AtomicU64, Ordering};
     static CTR: AtomicU64 = AtomicU64::new(0);
     let t = now_ms() as u64;
@@ -126,6 +125,7 @@ fn uuid() -> String {
 }
 
 /// Port of `validateEnvelope()`: cheap structural guard for ingress/egress.
+#[must_use]
 pub fn validate_envelope(env: &Envelope) -> bool {
     !env.head.id.is_empty()
         && !env.head.source.platform.is_empty()

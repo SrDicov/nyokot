@@ -1,4 +1,3 @@
-use nyokot::router::fanout_targets;
 use nyokot::umf::{create_envelope, validate_envelope, EnvelopeParams};
 
 fn params(platform: &str, channel: &str) -> EnvelopeParams {
@@ -33,19 +32,43 @@ fn envelope_rejects_empty_platform_or_channel() {
 }
 
 #[test]
-fn fanout_skips_origin_and_visited() {
-    // Port of index.ts router semantics.
-    assert_eq!(
-        fanout_targets("discord", &["discord".into()]),
-        vec!["stoat", "fluxer"]
-    );
-    assert_eq!(
-        fanout_targets("github", &["github".into(), "discord".into()]),
-        vec!["stoat", "fluxer"]
-    );
-    assert!(fanout_targets(
-        "discord",
-        &["discord".into(), "stoat".into(), "fluxer".into()]
-    )
-    .is_empty());
+fn envelope_timestamp_is_current_ms() {
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let e = create_envelope(params("discord", "chan1")).unwrap();
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!(e.head.timestamp >= before && e.head.timestamp <= after);
+    assert_eq!(e.head.timestamp, e.head.source.timestamp);
+    assert_eq!(e.head.id, e.head.correlation_id);
+    assert_eq!(e.head.source.id, e.head.id);
+}
+
+#[test]
+fn envelope_ids_are_unique() {
+    let a = create_envelope(params("discord", "chan1")).unwrap();
+    let b = create_envelope(params("discord", "chan1")).unwrap();
+    assert_ne!(a.head.id, b.head.id);
+    assert!(!a.head.id.is_empty());
+}
+
+#[test]
+fn validate_envelope_rejects_each_empty_field() {
+    let base = create_envelope(params("discord", "chan1")).unwrap();
+    let mut e = base.clone();
+    e.head.id.clear();
+    assert!(!validate_envelope(&e));
+    let mut e = base.clone();
+    e.head.source.platform.clear();
+    assert!(!validate_envelope(&e));
+    let mut e = base.clone();
+    e.head.source.channel_id.clear();
+    assert!(!validate_envelope(&e));
+    let mut e = base;
+    e.head.trace_path.clear();
+    assert!(!validate_envelope(&e));
 }

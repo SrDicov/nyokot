@@ -7,10 +7,10 @@ push events to the channels each server linked — nothing more, nothing less.
 ## Commands
 
 Prefixes are configured in `NYOKOT_PREFIXES` (`|`-separated, e.g. `!|¡|.|,`); every prefix
-works on every platform. All commands run **in the channel they target** and
-`connect` requires **server admin** (`Administrator` / `Manage Guild` or the
-platform equivalent). `disconnect` / `pause` / `resume` are strictly
-**per-channel**.
+works on every platform. All commands run **in the channel they target**; every
+modifying command (`connect`, `disconnect`, `pause`, `resume`) requires **server
+admin** (`Administrator` / `Manage Guild` or the platform equivalent).
+`disconnect` / `pause` / `resume` are strictly **per-channel**.
 
 | Command | Effect |
 |---|---|
@@ -32,15 +32,17 @@ pushes for those repos. `/connect -r all -n all` is the catch-all.
    never pasted). `cp` the PEM next to it with `chmod 600`.
 3. Point the App's webhook at `https://<host>/webhook` with the same secret as
    `GITHUB_WEBHOOK_SECRET`.
-4. `cargo run --release` (or Docker / systemd, see below).
+4. In the Discord Developer Portal enable **Message Content Intent** under
+   Bot > Privileged Gateway Intents (required for prefix commands).
+5. `cargo run --release` (or Docker / systemd, see below).
 
 ## Security model
 
 - Webhook payloads verified with **HMAC-SHA256 in constant time over raw
   bytes** before any JSON parsing; missing/invalid signature → `401`.
 - GitHub App least privilege (read-only) + short-lived installation tokens.
-- Admin-only `connect`; fail-closed permission checks; secrets only via env,
-  never logged.
+- Admin-only `connect`/`disconnect`/`pause`/`resume`; fail-closed permission
+  checks; secrets only via env, never logged.
 - Proactive per-channel pacing avoids Discord 429s; embeds truncated to
   Discord's hard limits (multibyte-safe).
 
@@ -54,11 +56,11 @@ pushes for those repos. `/connect -r all -n all` is the catch-all.
 ## Layout
 
 `src/umf.rs` (message envelope + `trace_path` loop prevention),
-`src/adapters/` (one `Adapter` trait impl per platform),
+`src/adapters/` (`DiscordAdapter` gateway, `HttpShimAdapter` for Stoat/Fluxer),
 `src/github.rs` (HMAC, event parsers, App client), `src/commands.rs` +
 `src/command_exec.rs` (shared grammar, identical on all platforms),
-`src/router.rs`, `src/db.rs` (SQLite WAL + migrations), `src/notifier.rs`
-(paced outbox), `src/webhook.rs` (`POST /webhook`).
+`src/db.rs` (SQLite WAL + migrations), `src/notifier.rs` (per-channel paced
+outbox), `src/webhook.rs` (`POST /webhook` with delivery dedupe).
 
 ## License
 

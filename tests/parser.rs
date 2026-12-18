@@ -39,7 +39,6 @@ fn connect_full_example() {
         Command::Connect(ConnectArgs {
             all_repos: false,
             repos: vec!["kasha".into(), "cnr".into(), "nk-web".into()],
-            all_kinds: false,
             kinds: vec!["pr".into(), "is".into(), "co".into()],
         })
     );
@@ -52,7 +51,6 @@ fn connect_all_expands() {
         Command::Connect(ConnectArgs {
             all_repos: true,
             repos: vec![],
-            all_kinds: true,
             kinds: vec!["pr".into(), "is".into(), "co".into()],
         })
     );
@@ -71,4 +69,20 @@ fn connect_errors() {
     // Bare word before any flag is rejected (flags are mandatory).
     let e = parse(&px(), "/connect kasha -n pr").unwrap().unwrap_err();
     assert_eq!(e, ParseError::MissingRepos);
+}
+
+#[test]
+fn parse_error_display_messages() {
+    assert_eq!(
+        ParseError::MissingRepos.to_string(),
+        "missing `-r <repos...|all>`."
+    );
+    assert_eq!(
+        ParseError::MissingKinds.to_string(),
+        "missing `-n <pr|is|co|all...>`."
+    );
+    assert_eq!(
+        ParseError::UnknownKind("foo".into()).to_string(),
+        "unknown notification `foo` (use pr, is, co or all)."
+    );
 }

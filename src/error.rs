@@ -12,12 +12,18 @@ pub enum Error {
     Migrate(#[from] sqlx::migrate::MigrateError),
     #[error("github error: {0}")]
     Github(#[from] octocrab::Error),
-    #[error("github: {0}")]
-    GithubMsg(String),
+    #[error("github app not installed on {org}")]
+    GithubNotInstalled {
+        org: String,
+        #[source]
+        source: octocrab::Error,
+    },
     #[error("discord error: {0}")]
     Discord(#[from] serenity::Error),
-    #[error("http error: {0}")]
-    Http(String),
+    #[error("http request error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("http status {0}")]
+    HttpStatus(u16),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("umf validation failed: {0}")]

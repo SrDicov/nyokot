@@ -10,3 +10,4 @@
 *.log
 recipe.json
 Cargo.lock.bak
+/fuzz/target/

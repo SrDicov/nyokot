@@ -1,7 +1,7 @@
 //! End-to-end command + routing flow against a temp SQLite file,
 //! driven through the shared `handle_text` entry point with a fake GitHub.
 
-use nyokot::command_exec::{handle_text, RepoSource, Target};
+use nyokot::command_exec::{handle_text, RepoSource, Role, Target};
 use nyokot::db::{self, Db};
 use nyokot::error::Result;
 use std::collections::HashMap;
@@ -13,8 +13,8 @@ struct Fake {
 }
 
 impl RepoSource for Fake {
-    async fn repo_exists(&self, name: &str) -> Result<Option<(i64, String)>> {
-        Ok(self.repos.get(name).cloned())
+    fn list_repos(&self) -> impl std::future::Future<Output = Result<Vec<(i64, String)>>> + Send {
+        std::future::ready(Ok(self.repos.values().cloned().collect()))
     }
 }
 
@@ -67,7 +67,7 @@ async fn connect_pause_resume_disconnect_per_channel() {
         &gh,
         &px(),
         &target("discord", "A"),
-        true,
+        Role::Admin,
         "/connect -r kasha -n pr",
     )
     .await
@@ -79,20 +79,34 @@ async fn connect_pause_resume_disconnect_per_channel() {
         db::resolve_channels(&db, "pr", 1).await.unwrap(),
         vec![("A".to_string(), "discord".to_string())]
     );
-    assert!(db::resolve_channels(&db, "is", 1).await.unwrap().is_empty());
-    assert!(db::resolve_channels(&db, "pr", 2).await.unwrap().is_empty());
+    assert_eq!(db::resolve_channels(&db, "is", 1).await.unwrap(), vec![]);
+    assert_eq!(db::resolve_channels(&db, "pr", 2).await.unwrap(), vec![]);
 
     // pause is per-channel: A stops receiving
-    let r = handle_text(&db, &gh, &px(), &target("discord", "A"), true, "/pause")
-        .await
-        .unwrap();
+    let r = handle_text(
+        &db,
+        &gh,
+        &px(),
+        &target("discord", "A"),
+        Role::Admin,
+        "/pause",
+    )
+    .await
+    .unwrap();
     assert!(r.contains("paused"), "{r}");
-    assert!(db::resolve_channels(&db, "pr", 1).await.unwrap().is_empty());
+    assert_eq!(db::resolve_channels(&db, "pr", 1).await.unwrap(), vec![]);
 
     // resume restores
-    let r = handle_text(&db, &gh, &px(), &target("discord", "A"), true, "/resume")
-        .await
-        .unwrap();
+    let r = handle_text(
+        &db,
+        &gh,
+        &px(),
+        &target("discord", "A"),
+        Role::Admin,
+        "/resume",
+    )
+    .await
+    .unwrap();
     assert!(r.contains("resumed"), "{r}");
     assert_eq!(db::resolve_channels(&db, "pr", 1).await.unwrap().len(), 1);
 
@@ -102,18 +116,26 @@ async fn connect_pause_resume_disconnect_per_channel() {
         &gh,
         &px(),
         &target("discord", "A"),
-        true,
+        Role::Admin,
         "/disconnect",
     )
     .await
     .unwrap();
     assert!(r.contains("unlinked"), "{r}");
-    assert!(db::resolve_channels(&db, "pr", 1).await.unwrap().is_empty());
+    assert_eq!(db::resolve_channels(&db, "pr", 1).await.unwrap(), vec![]);
+    assert!(!db::disconnect_channel(&db, "discord", "A").await.unwrap());
 
     // pause/resume on an unlinked channel say so
-    let r = handle_text(&db, &gh, &px(), &target("discord", "A"), true, "/pause")
-        .await
-        .unwrap();
+    let r = handle_text(
+        &db,
+        &gh,
+        &px(),
+        &target("discord", "A"),
+        Role::Admin,
+        "/pause",
+    )
+    .await
+    .unwrap();
     assert!(r.contains("not linked"), "{r}");
 
     std::fs::remove_file(path).ok();
@@ -130,7 +152,7 @@ async fn connect_all_is_catch_all_and_unknown_repos_save_nothing() {
         &gh,
         &px(),
         &target("stoat", "B"),
-        true,
+        Role::Admin,
         "/connect -r nope -n all",
     )
     .await
@@ -147,7 +169,7 @@ async fn connect_all_is_catch_all_and_unknown_repos_save_nothing() {
         &gh,
         &px(),
         &target("stoat", "B"),
-        true,
+        Role::Admin,
         "/connect -r all -n all",
     )
     .await
@@ -176,7 +198,7 @@ async fn non_admin_cannot_connect_but_can_read_help() {
         &gh,
         &px(),
         &target("fluxer", "C"),
-        false,
+        Role::Member,
         "/connect -r kasha -n pr",
     )
     .await
@@ -187,11 +209,45 @@ async fn non_admin_cannot_connect_but_can_read_help() {
         .unwrap()
         .is_none());
 
-    let r = handle_text(&db, &gh, &px(), &target("fluxer", "C"), false, "/help")
-        .await
-        .unwrap();
+    let r = handle_text(
+        &db,
+        &gh,
+        &px(),
+        &target("fluxer", "C"),
+        Role::Member,
+        "/help",
+    )
+    .await
+    .unwrap();
     assert!(r.contains("connect"), "{r}");
 
+    std::fs::remove_file(path).ok();
+}
+
+#[tokio::test]
+async fn non_admin_cannot_pause_resume_or_disconnect() {
+    let (db, path) = test_db().await;
+    let gh = fake();
+    handle_text(
+        &db,
+        &gh,
+        &px(),
+        &target("discord", "D"),
+        Role::Admin,
+        "/connect -r kasha -n pr",
+    )
+    .await
+    .unwrap();
+    for cmd in ["/pause", "/resume", "/disconnect"] {
+        let r = handle_text(&db, &gh, &px(), &target("discord", "D"), Role::Member, cmd)
+            .await
+            .unwrap();
+        assert!(r.contains("admin"), "{cmd}: {r}");
+    }
+    assert_eq!(
+        db::resolve_channels(&db, "pr", 1).await.unwrap(),
+        vec![("D".to_string(), "discord".to_string())]
+    );
     std::fs::remove_file(path).ok();
 }
 
@@ -200,27 +256,29 @@ async fn shim_ingress_entry_points_share_grammar() {
     // Stoat/Fluxer gateways will call exactly this once their APIs land.
     let (db, path) = test_db().await;
     let gh = fake();
-    let stoat = nyokot::adapters::StoatAdapter::new(
+    let stoat = nyokot::adapters::HttpShimAdapter::new(
+        "stoat",
         None,
-        "http://x".into(),
+        "http://x",
         px(),
         db.clone(),
         Duration::from_secs(1),
     );
-    let fluxer = nyokot::adapters::FluxerAdapter::new(
+    let fluxer = nyokot::adapters::HttpShimAdapter::new(
+        "fluxer",
         None,
-        "http://x".into(),
+        "http://x",
         px(),
         db.clone(),
         Duration::from_secs(1),
     );
     let r = stoat
-        .inbound_text(&gh, "g", "S1", true, "/connect -r cnr -n is co")
+        .inbound_text(&gh, "g", "S1", Role::Admin, "/connect -r cnr -n is co")
         .await
         .unwrap();
     assert!(r.contains("Linked"), "{r}");
     let r = fluxer
-        .inbound_text(&gh, "g", "F1", true, "/connect -r all -n pr")
+        .inbound_text(&gh, "g", "F1", Role::Admin, "/connect -r all -n pr")
         .await
         .unwrap();
     assert!(r.contains("Linked"), "{r}");
