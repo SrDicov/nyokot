@@ -1,7 +1,8 @@
 use crate::error::{Error, Result};
 use std::env;
 
-#[derive(Debug, Clone)]
+/// Runtime configuration loaded from environment variables.
+#[derive(Clone)]
 pub struct Config {
     /// Command prefixes (`NYOKOT_PREFIXES`, `|`-separated — `|` was chosen
     /// because `,` itself is a valid prefix).
@@ -38,6 +39,10 @@ fn optional(name: &str) -> Option<String> {
 
 impl Config {
     /// Fail-closed: required values must be present and non-empty.
+    ///
+    /// # Errors
+    /// Returns [`Error::MissingEnv`] for missing GitHub variables and
+    /// [`Error::InvalidConfig`] for a non-numeric app id or empty prefixes.
     pub fn from_env() -> Result<Self> {
         let prefixes: Vec<String> = env::var("NYOKOT_PREFIXES")
             .unwrap_or_else(|_| "/".to_string())

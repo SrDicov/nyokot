@@ -20,6 +20,25 @@ fn push_formats_commits_with_links() {
 }
 
 #[test]
+fn push_over_budget_hides_extra_commits() {
+    let msg = "x".repeat(2000);
+    let p = serde_json::json!({
+        "ref": "refs/heads/main",
+        "repository": {"id": 1, "full_name": "o/r"},
+        "sender": {"login": "dev"},
+        "commits": [
+            {"id": "1111111a", "url": "https://x/1", "message": msg},
+            {"id": "2222222b", "url": "https://x/2", "message": msg},
+            {"id": "3333333c", "url": "https://x/3", "message": msg}
+        ]
+    });
+    let ev = parse_event("push", &p).unwrap();
+    assert!(ev.text.contains("1111111"), "{}", ev.text);
+    assert!(!ev.text.contains("2222222"), "{}", ev.text);
+    assert!(ev.text.contains("... and 2 more commits"), "{}", ev.text);
+}
+
+#[test]
 fn push_without_commits_ignored() {
     let p = serde_json::json!({
         "ref": "refs/heads/main",
@@ -83,6 +102,26 @@ fn issues_and_comments() {
     let e = parse_event("issue_comment", &comment).unwrap();
     assert_eq!(e.kind, "is");
     assert!(e.title.contains("#9"));
+}
+
+#[test]
+fn events_without_repository_ignored() {
+    let pr = serde_json::json!({
+        "action": "opened",
+        "pull_request": {"number": 1, "title": "x", "body": "", "html_url": "", "merged": false}
+    });
+    assert!(parse_event("pull_request", &pr).is_none());
+    let issue = serde_json::json!({
+        "action": "opened",
+        "issue": {"number": 1, "title": "x", "body": ""}
+    });
+    assert!(parse_event("issues", &issue).is_none());
+    let comment = serde_json::json!({
+        "action": "created",
+        "issue": {"number": 1, "title": "x"},
+        "comment": {"body": "hi"}
+    });
+    assert!(parse_event("issue_comment", &comment).is_none());
 }
 
 #[test]

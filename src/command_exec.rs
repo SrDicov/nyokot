@@ -2,19 +2,17 @@
 //!
 //! `handle_text` is the single entry point: platform gateways parse their
 //! native event into (guild, channel, user, admin?, text) and call it.
-//! `disconnect`/`pause`/`resume` are strictly per-channel.
+//! `disconnect`/`pause`/`resume` are strictly per-channel and admins only.
 
 use crate::commands::{help_text, parse, Command};
 use crate::db::Db;
 use crate::error::Result;
 use std::future::Future;
 
-/// Anything that can validate org repos (real [`crate::github::GithubApp`]
+/// Anything that can list account repos (real [`crate::github::GithubApp`]
 /// in prod, a fake in tests).
-#[allow(async_fn_in_trait)] // single-crate binary; Send-ness verified at spawn sites
 pub trait RepoSource: Send + Sync {
-    fn repo_exists(&self, name: &str)
-        -> impl Future<Output = Result<Option<(i64, String)>>> + Send;
+    fn list_repos(&self) -> impl Future<Output = Result<Vec<(i64, String)>>> + Send;
 }
 
 pub struct Target<'a> {
@@ -23,47 +21,92 @@ pub struct Target<'a> {
     pub channel_id: &'a str,
 }
 
+/// Caller's permission level in the source server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Admin,
+    Member,
+}
+
 /// Full inbound flow. Returns `None` when the text is not a command.
+///
+/// # Errors
+/// Returns `None` only for non-command text; command failures are returned as
+/// a user-facing message because every gateway replies with the returned text.
 pub async fn handle_text<S: RepoSource>(
     db: &Db,
     gh: &S,
     prefixes: &[String],
     target: &Target<'_>,
-    is_admin: bool,
+    role: Role,
     text: &str,
 ) -> Option<String> {
     let cmd = parse(prefixes, text)?;
+    let cmd = match cmd {
+        Ok(c) => c,
+        Err(e) => return Some(format!("Error: {e}")),
+    };
     match cmd {
-        Ok(Command::Help) => Some(help_text(
-            prefixes.first().map(String::as_str).unwrap_or("/"),
-        )),
-        Ok(Command::Disconnect) => {
+        Command::Help => Some(help_text(prefixes.first().map_or("/", String::as_str))),
+        Command::Disconnect => {
+            if role != Role::Admin {
+                return Some("Only server admins can use this command.".into());
+            }
             match crate::db::disconnect_channel(db, target.platform, target.channel_id).await {
-                Ok(_) => Some("Channel unlinked. No further notifications here.".into()),
-                Err(e) => Some(format!("Failed to disconnect: {e}")),
+                Ok(true) => Some("Channel unlinked. No further notifications here.".into()),
+                Ok(false) => Some("This channel is not linked.".into()),
+                Err(e) => {
+                    tracing::error!("disconnect failed: {e}");
+                    Some("Failed to disconnect. Try again later.".into())
+                }
             }
         }
-        Ok(Command::Pause) => {
-            match crate::db::set_paused(db, target.platform, target.channel_id, true).await {
+        Command::Pause => {
+            if role != Role::Admin {
+                return Some("Only server admins can use this command.".into());
+            }
+            match crate::db::set_paused(
+                db,
+                target.platform,
+                target.channel_id,
+                crate::db::PauseState::Paused,
+            )
+            .await
+            {
                 Ok(true) => Some("Notifications paused in this channel.".into()),
                 Ok(false) => Some("This channel is not linked. Use `connect` first.".into()),
-                Err(e) => Some(format!("Failed to pause: {e}")),
+                Err(e) => {
+                    tracing::error!("pause failed: {e}");
+                    Some("Failed to pause. Try again later.".into())
+                }
             }
         }
-        Ok(Command::Resume) => {
-            match crate::db::set_paused(db, target.platform, target.channel_id, false).await {
+        Command::Resume => {
+            if role != Role::Admin {
+                return Some("Only server admins can use this command.".into());
+            }
+            match crate::db::set_paused(
+                db,
+                target.platform,
+                target.channel_id,
+                crate::db::PauseState::Active,
+            )
+            .await
+            {
                 Ok(true) => Some("Notifications resumed in this channel.".into()),
                 Ok(false) => Some("This channel is not linked. Use `connect` first.".into()),
-                Err(e) => Some(format!("Failed to resume: {e}")),
+                Err(e) => {
+                    tracing::error!("resume failed: {e}");
+                    Some("Failed to resume. Try again later.".into())
+                }
             }
         }
-        Ok(Command::Connect(args)) => {
-            if !is_admin {
+        Command::Connect(args) => {
+            if role != Role::Admin {
                 return Some("Only server admins can use this command.".into());
             }
             Some(execute_connect(db, gh, target, args).await)
         }
-        Err(e) => Some(format!("Error: {e}")),
     }
 }
 
@@ -74,25 +117,32 @@ async fn execute_connect<S: RepoSource>(
     args: crate::commands::ConnectArgs,
 ) -> String {
     // Validate BEFORE writing anything (no partial state on unknown repos).
-    let mut repo_ids: Vec<i64> = vec![];
-    let mut missing: Vec<String> = vec![];
+    let mut resolved: Vec<(i64, String)> = vec![];
     if !args.all_repos {
+        let all = match gh.list_repos().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("github repo lookup failed: {e}");
+                return "Failed to check repos on GitHub. Try again later.".into();
+            }
+        };
+        let mut missing: Vec<String> = vec![];
         for r in &args.repos {
-            // Accept `org/repo` or bare `repo`.
-            let bare = r.split('/').next_back().unwrap_or(r);
-            match gh.repo_exists(bare).await {
-                Ok(Some((id, full))) => {
-                    let _ = sqlx::query(
-                        "INSERT OR IGNORE INTO github_repos(repo_id, full_name) VALUES(?1, ?2)",
-                    )
-                    .bind(id)
-                    .bind(&full)
-                    .execute(db)
-                    .await;
-                    repo_ids.push(id);
+            let bare = r.rsplit('/').next().unwrap_or(r);
+            let found = all.iter().find(|(_, full)| {
+                full.eq_ignore_ascii_case(r)
+                    || full
+                        .rsplit('/')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(bare))
+            });
+            match found {
+                Some((id, full)) => {
+                    if !resolved.iter().any(|(rid, _)| *rid == *id) {
+                        resolved.push((*id, full.clone()));
+                    }
                 }
-                Ok(None) => missing.push(r.clone()),
-                Err(e) => return format!("GitHub lookup failed: {e}"),
+                None => missing.push(r.clone()),
             }
         }
         if !missing.is_empty() {
@@ -102,22 +152,32 @@ async fn execute_connect<S: RepoSource>(
             );
         }
     }
-    if let Err(e) =
-        crate::db::ensure_guild_channel(db, target.platform, target.guild_id, target.channel_id)
-            .await
-    {
-        return format!("Failed to link channel: {e}");
+
+    let repo_ids: Vec<i64> = resolved.iter().map(|(id, _)| *id).collect();
+    let save: Result<()> = async {
+        let mut tx = db.begin().await?;
+        for (id, full) in &resolved {
+            crate::db::cache_repo(&mut tx, *id, full).await?;
+        }
+        crate::db::ensure_guild_channel(
+            &mut tx,
+            target.platform,
+            target.guild_id,
+            target.channel_id,
+        )
+        .await?;
+        crate::db::set_subscriptions(&mut tx, target.platform, target.channel_id, &args.kinds)
+            .await?;
+        crate::db::set_repo_filters(&mut tx, target.platform, target.channel_id, &repo_ids).await?;
+        tx.commit().await?;
+        Ok(())
     }
-    if let Err(e) =
-        crate::db::set_subscriptions(db, target.platform, target.channel_id, &args.kinds).await
-    {
-        return format!("Failed to save subscriptions: {e}");
+    .await;
+    if let Err(e) = save {
+        tracing::error!("connect failed: {e}");
+        return "Failed to link channel. Nothing was saved.".into();
     }
-    if let Err(e) =
-        crate::db::set_repo_filters(db, target.platform, target.channel_id, &repo_ids).await
-    {
-        return format!("Failed to save repo filters: {e}");
-    }
+
     let repos = if args.all_repos {
         "all repos".into()
     } else {

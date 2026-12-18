@@ -1,8 +1,5 @@
-// Errors are cold paths; boxing them would only add noise.
-#![allow(clippy::result_large_err)]
-
-use nyokot::adapters::{egress_loop, Adapter, DiscordAdapter, FluxerAdapter, StoatAdapter};
-use nyokot::{bus, config, db, github, router, webhook};
+use nyokot::adapters::{egress_loop, Adapter, DiscordAdapter, HttpShimAdapter};
+use nyokot::{bus, config, db, github, webhook};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,18 +18,50 @@ async fn main() {
 
 async fn run() -> nyokot::error::Result<()> {
     let cfg = config::Config::from_env()?;
-    let db = db::connect(&cfg.database_url).await?;
     let gh = Arc::new(github::GithubApp::new(
         cfg.github_app_id,
         &cfg.github_private_key_path,
         cfg.github_org.clone(),
     )?);
+    let db = db::connect(&cfg.database_url).await?;
 
-    let (bus, _) = bus::new_bus();
+    let bus = bus::new_bus();
+    let discord_rx = bus.subscribe();
+    let stoat_rx = bus.subscribe();
+    let fluxer_rx = bus.subscribe();
     let interval = Duration::from_secs(cfg.notify_interval_secs);
 
-    // Router: ingress fan-out with trace_path loop prevention.
-    tokio::spawn(router::run(bus.clone(), bus.subscribe()));
+    // Adapters (each starts only if its token is configured).
+    let discord = Arc::new(DiscordAdapter::new(
+        cfg.discord_token.clone(),
+        cfg.prefixes.clone(),
+        db.clone(),
+        gh.clone(),
+        interval,
+    ));
+    let stoat = Arc::new(HttpShimAdapter::new(
+        "stoat",
+        cfg.stoat_token.clone(),
+        &cfg.stoat_base_url,
+        cfg.prefixes.clone(),
+        db.clone(),
+        interval,
+    ));
+    let fluxer = Arc::new(HttpShimAdapter::new(
+        "fluxer",
+        cfg.fluxer_token.clone(),
+        &cfg.fluxer_base_url,
+        cfg.prefixes.clone(),
+        db.clone(),
+        interval,
+    ));
+
+    discord.start().await?;
+    stoat.start().await?;
+    fluxer.start().await?;
+    tokio::spawn(egress_loop(discord.clone(), discord_rx));
+    tokio::spawn(egress_loop(stoat.clone(), stoat_rx));
+    tokio::spawn(egress_loop(fluxer.clone(), fluxer_rx));
 
     // Webhook listener (verified BEFORE use — see webhook.rs).
     let wstate = webhook::WebhookState {
@@ -47,43 +76,41 @@ async fn run() -> nyokot::error::Result<()> {
             tracing::error!("webhook server ended: {e}");
         }
     });
-
-    // Adapters (each starts only if its token is configured).
-    let discord = Arc::new(DiscordAdapter::new(
-        cfg.discord_token.clone(),
-        cfg.prefixes.clone(),
-        db.clone(),
-        gh.clone(),
-        interval,
-    ));
-    let stoat = Arc::new(StoatAdapter::new(
-        cfg.stoat_token.clone(),
-        cfg.stoat_base_url.clone(),
-        cfg.prefixes.clone(),
-        db.clone(),
-        interval,
-    ));
-    let fluxer = Arc::new(FluxerAdapter::new(
-        cfg.fluxer_token.clone(),
-        cfg.fluxer_base_url.clone(),
-        cfg.prefixes.clone(),
-        db.clone(),
-        interval,
-    ));
-
-    discord.start().await?;
-    stoat.start().await?;
-    fluxer.start().await?;
-    tokio::spawn(egress_loop(discord.clone(), bus.clone()));
-    tokio::spawn(egress_loop(stoat.clone(), bus.clone()));
-    tokio::spawn(egress_loop(fluxer.clone(), bus.clone()));
     tracing::info!("Ñyokot started.");
 
-    // Graceful shutdown (port of Chatry's SIGINT/SIGTERM handling).
-    tokio::signal::ctrl_c().await.ok();
+    // Graceful shutdown on SIGINT or SIGTERM.
+    wait_for_shutdown().await;
     tracing::info!("shutdown signal received");
-    discord.stop().await?;
-    stoat.stop().await?;
-    fluxer.stop().await?;
+    if let Err(e) = discord.stop().await {
+        tracing::error!("discord stop failed: {e}");
+    }
+    if let Err(e) = stoat.stop().await {
+        tracing::error!("stoat stop failed: {e}");
+    }
+    if let Err(e) = fluxer.stop().await {
+        tracing::error!("fluxer stop failed: {e}");
+    }
     Ok(())
+}
+
+async fn wait_for_shutdown() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c().await.ok();
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }

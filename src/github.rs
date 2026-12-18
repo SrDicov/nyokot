@@ -23,14 +23,15 @@ pub struct NotifyEvent {
     pub color: u32,
 }
 
-pub const COLOR_COMMIT: u32 = 0x5865F2;
-pub const COLOR_PR_OPEN: u32 = 0x2EA043;
-pub const COLOR_PR_MERGED: u32 = 0x8957E5;
-pub const COLOR_PR_CLOSED: u32 = 0xDA3633;
-pub const COLOR_ISSUE: u32 = 0xD29922;
+pub const COLOR_COMMIT: u32 = 0x0058_65F2;
+pub const COLOR_PR_OPEN: u32 = 0x002E_A043;
+pub const COLOR_PR_MERGED: u32 = 0x0089_57E5;
+pub const COLOR_PR_CLOSED: u32 = 0x00DA_3633;
+pub const COLOR_ISSUE: u32 = 0x00D2_9922;
 
 /// Constant-time HMAC-SHA256 verification over raw bytes.
 /// Returns `false` (never panics) on missing prefix, bad hex, or mismatch.
+#[must_use]
 pub fn verify_signature(secret: &[u8], body: &[u8], header: &str) -> bool {
     let hex_part = match header.strip_prefix("sha256=") {
         Some(h) => h,
@@ -73,6 +74,7 @@ fn sender_of(payload: &serde_json::Value) -> String {
 }
 
 /// Dispatch on `X-GitHub-Event`. Returns `None` for actions we don't notify.
+#[must_use]
 pub fn parse_event(event: &str, payload: &serde_json::Value) -> Option<NotifyEvent> {
     match event {
         "push" => parse_push(payload),
@@ -83,9 +85,13 @@ pub fn parse_event(event: &str, payload: &serde_json::Value) -> Option<NotifyEve
     }
 }
 
+fn valid_repo(repo_id: i64, full_name: &str) -> bool {
+    repo_id != 0 && !full_name.is_empty()
+}
+
 fn parse_push(p: &serde_json::Value) -> Option<NotifyEvent> {
     let (repo_id, full_name) = repo_of(p);
-    if full_name.is_empty() {
+    if !valid_repo(repo_id, &full_name) {
         return None;
     }
     let branch = p
@@ -93,18 +99,14 @@ fn parse_push(p: &serde_json::Value) -> Option<NotifyEvent> {
         .and_then(|r| r.as_str())
         .unwrap_or("")
         .replace("refs/heads/", "");
-    let commits = p
-        .get("commits")
-        .and_then(|c| c.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let commits = p.get("commits").and_then(|c| c.as_array())?;
     if commits.is_empty() {
         return None;
     }
     let mut lines = vec![];
     let mut total = 0usize;
     let mut hidden = 0usize;
-    for c in &commits {
+    for c in commits {
         let sha = str_field(c, "id");
         let short = sha.get(..7).unwrap_or(&sha);
         let url = str_field(c, "url");
@@ -148,6 +150,9 @@ fn parse_pr(p: &serde_json::Value) -> Option<NotifyEvent> {
         _ => return None,
     };
     let (repo_id, full_name) = repo_of(p);
+    if !valid_repo(repo_id, &full_name) {
+        return None;
+    }
     let num = pr.get("number").and_then(|n| n.as_u64()).unwrap_or(0);
     let title = str_field(pr, "title");
     let head = pr
@@ -180,6 +185,9 @@ fn parse_issue(p: &serde_json::Value) -> Option<NotifyEvent> {
     }
     let issue = p.get("issue")?;
     let (repo_id, full_name) = repo_of(p);
+    if !valid_repo(repo_id, &full_name) {
+        return None;
+    }
     let num = issue.get("number").and_then(|n| n.as_u64()).unwrap_or(0);
     let action = str_field(p, "action");
     let labels: Vec<String> = issue
@@ -219,6 +227,9 @@ fn parse_comment(p: &serde_json::Value) -> Option<NotifyEvent> {
     let issue = p.get("issue")?;
     let comment = p.get("comment")?;
     let (repo_id, full_name) = repo_of(p);
+    if !valid_repo(repo_id, &full_name) {
+        return None;
+    }
     let num = issue.get("number").and_then(|n| n.as_u64()).unwrap_or(0);
     Some(NotifyEvent {
         kind: EVENT_ISSUE,
@@ -233,6 +244,7 @@ fn parse_comment(p: &serde_json::Value) -> Option<NotifyEvent> {
 }
 
 /// Truncate on char boundaries (never split multibyte/emoji) + suffix.
+#[must_use]
 pub fn truncate(s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
@@ -252,6 +264,10 @@ pub struct GithubApp {
 }
 
 impl GithubApp {
+    /// Load the GitHub App PEM key from disk.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidConfig`] if the file cannot be read or is not PEM.
     pub fn new(app_id: u64, private_key_path: &str, org: String) -> Result<Self> {
         let pem = std::fs::read(private_key_path).map_err(|e| {
             Error::InvalidConfig(format!("cannot read GITHUB_PRIVATE_KEY_PATH: {e}"))
@@ -281,11 +297,9 @@ impl GithubApp {
                     None,
                 )
                 .await
-                .map_err(|_| {
-                    Error::GithubMsg(format!(
-                        "github app is not installed on {} (org or user)",
-                        self.org
-                    ))
+                .map_err(|source| Error::GithubNotInstalled {
+                    org: self.org.clone(),
+                    source,
                 })?
             }
             Err(e) => return Err(Error::Github(e)),
@@ -293,23 +307,10 @@ impl GithubApp {
         Ok(app.installation(inst.id)?)
     }
 
-    /// Validate that `name` exists in the org. Returns (repo_id, full_name).
-    pub async fn repo_exists(&self, name: &str) -> Result<Option<(i64, String)>> {
-        let crab = self.installation_octocrab().await?;
-        match crab.repos(&self.org, name).get().await {
-            Ok(r) => Ok(Some((
-                r.id.0 as i64,
-                r.full_name
-                    .unwrap_or_else(|| format!("{}/{}", self.org, name)),
-            ))),
-            Err(octocrab::Error::GitHub { source, .. }) if source.message.contains("Not Found") => {
-                Ok(None)
-            }
-            Err(e) => Err(Error::Github(e)),
-        }
-    }
-
     /// All account repos — org or personal user — for `-r all` cache.
+    ///
+    /// # Errors
+    /// Returns [`Error::Github`] if GitHub lookup or pagination fails.
     pub async fn list_org_repos(&self) -> Result<Vec<(i64, String)>> {
         let crab = self.installation_octocrab().await?;
         let mut out = vec![];
@@ -342,5 +343,11 @@ impl GithubApp {
 }
 
 fn is_not_found(e: &octocrab::Error) -> bool {
-    matches!(e, octocrab::Error::GitHub { source, .. } if source.message.contains("Not Found"))
+    matches!(e, octocrab::Error::GitHub { source, .. } if source.status_code.as_u16() == 404)
+}
+
+impl crate::command_exec::RepoSource for GithubApp {
+    async fn list_repos(&self) -> Result<Vec<(i64, String)>> {
+        self.list_org_repos().await
+    }
 }

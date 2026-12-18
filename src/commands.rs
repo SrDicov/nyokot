@@ -2,7 +2,7 @@
 //!
 //! `<prefix>(help|connect|disconnect|pause|resume)`
 //! `connect -r <repo...|all> -n <pr|is|co|all...>`
-//! Prefixes come from `NYOKOT_PREFIXES` (CSV); all work on all platforms.
+//! Prefixes come from `NYOKOT_PREFIXES` (`|`-separated); all work on all platforms.
 
 use crate::umf::EVENT_KINDS;
 
@@ -11,8 +11,6 @@ pub struct ConnectArgs {
     /// `true` when `-r all` was given (catch-all: no repo_filters rows).
     pub all_repos: bool,
     pub repos: Vec<String>,
-    /// `true` when `-n all` was given.
-    pub all_kinds: bool,
     pub kinds: Vec<String>,
 }
 
@@ -32,6 +30,8 @@ pub enum ParseError {
     UnknownKind(String),
 }
 
+impl std::error::Error for ParseError {}
+
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -45,6 +45,7 @@ impl std::fmt::Display for ParseError {
 }
 
 /// Strip any configured prefix; returns the remainder if prefixed.
+#[must_use]
 pub fn strip_prefix<'a>(prefixes: &[String], text: &'a str) -> Option<&'a str> {
     let t = text.trim();
     prefixes
@@ -52,6 +53,11 @@ pub fn strip_prefix<'a>(prefixes: &[String], text: &'a str) -> Option<&'a str> {
         .find_map(|p| t.strip_prefix(p.as_str()).map(str::trim))
 }
 
+/// Parse a prefixed command; `None` means the text is not a command.
+///
+/// # Errors
+/// Returns [`ParseError`] when the command is recognized but its arguments are invalid.
+#[must_use]
 pub fn parse(prefixes: &[String], text: &str) -> Option<std::result::Result<Command, ParseError>> {
     let rest = strip_prefix(prefixes, text)?;
     let mut words: Vec<&str> = rest.split_whitespace().collect();
@@ -100,19 +106,20 @@ fn parse_connect(words: &[&str]) -> std::result::Result<Command, ParseError> {
     Ok(Command::Connect(ConnectArgs {
         all_repos,
         repos: if all_repos { vec![] } else { repos },
-        all_kinds,
         kinds: if all_kinds {
-            EVENT_KINDS.iter().map(|s| s.to_string()).collect()
+            EVENT_KINDS.iter().map(ToString::to_string).collect()
         } else {
             kinds
         },
     }))
 }
 
+/// Help message shown for the given command prefix.
+#[must_use]
 pub fn help_text(prefix: &str) -> String {
     format!(
-        "**Ñyokot** — GitHub org notifier.\n\
-         `{p}connect -r <repos...|all> -n <pr|is|co|all...>` — link THIS channel (admins only).\n\
+        "**Ñyokot** — GitHub org notifier. Modifying commands are admins only.\n\
+         `{p}connect -r <repos...|all> -n <pr|is|co|all...>` — link THIS channel.\n\
          `  -r` repos of the org, e.g. `-r kasha cnr nk-web`; `-r all` = every repo.\n\
          `  -n` what to notify: `pr` pull requests, `is` issues, `co` pushes/merges; `-n all` = everything.\n\
          `{p}disconnect` — unlink THIS channel.\n\
